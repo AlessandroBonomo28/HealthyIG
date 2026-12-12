@@ -3,15 +3,16 @@
 
 Replaces manual Linux VM + 7z + Ghidra patching by parsing ARM64 Mach-O string
 sections directly, breaking toxic Instagram endpoints (Home, Explore, Reels,
-and Reel chaining) in-place without shifting binary offsets, removing
-Extensions/PlugIns for SideStore/Sideloadly/AltStore compatibility, and
-preserving POSIX 0755 executable permissions even when repacked on Windows.
+and Reel chaining) in-place without shifting binary offsets, preserving POSIX
+0755 executable permissions even when repacked on Windows, and optionally
+injecting HealthyIGSideloadFix.dylib to solve the iOS force-quit logout issue.
 """
 
 from __future__ import annotations
 
 import argparse
 import logging
+import plistlib
 import shutil
 import struct
 import sys
@@ -25,17 +26,34 @@ LOGGER = logging.getLogger("healthyig_ios")
 EXECUTABLE_PATH = "Payload/Instagram.app/Instagram"
 INFO_PLIST_PATH = "Payload/Instagram.app/Info.plist"
 FRAMEWORKS_PREFIX = "Payload/Instagram.app/Frameworks/"
+
+SIDELOAD_FIX_NAME = "HealthyIGSideloadFix.dylib"
+SIDELOAD_FIX_ARCHIVE_PATH = f"{FRAMEWORKS_PREFIX}{SIDELOAD_FIX_NAME}"
+SIDELOAD_FIX_MAIN_INSTALL_NAME = f"@executable_path/Frameworks/{SIDELOAD_FIX_NAME}"
+SIDELOAD_FIX_EXT_INSTALL_NAME = (
+    f"@executable_path/../../Frameworks/{SIDELOAD_FIX_NAME}"
+)
+
 EXTENSION_PREFIXES = (
     "Payload/Instagram.app/Extensions/",
     "Payload/Instagram.app/PlugIns/",
 )
+UNSUPPORTED_EXTENSION_POINTS = {
+    "com.apple.usernotifications.content-extension",
+    "com.apple.usernotifications.service",
+}
+UNSUPPORTED_EXTENSION_BUNDLE_IDS = {
+    "com.burbn.instagram.lockscreencamera",
+}
 
 # Mach-O constants
 MH_MAGIC_64 = 0xFEEDFACF
 FAT_MAGIC = 0xCAFEBABE
 FAT_MAGIC_64 = 0xCAFEBABF
 CPU_TYPE_ARM64 = 0x0100000C
+MH_DYLIB = 0x6
 
+LC_LOAD_DYLIB = 0xC
 LC_SEGMENT_64 = 0x19
 LC_ENCRYPTION_INFO = 0x21
 LC_ENCRYPTION_INFO_64 = 0x2C
@@ -318,6 +336,51 @@ def patch_macho_endpoints(
     return hit_counts
 
 
+def validate_sideload_fix_dylib(dylib_path: Path) -> None:
+    """Verify that the supplied runtime fix library is an ARM64 Mach-O dylib."""
+    header = dylib_path.read_bytes()[:32]
+    if len(header) != 32:
+        raise ValueError(f"Truncated runtime fix dylib: {dylib_path}")
+    magic, cpu_type, _, file_type, _, _, _, _ = struct.unpack("<IiiIIIII", header)
+    if magic != MH_MAGIC_64 or cpu_type != CPU_TYPE_ARM64 or file_type != MH_DYLIB:
+        raise ValueError(f"{dylib_path.name} is not a valid ARM64 Mach-O dylib.")
+
+
+def inject_load_dylib(binary_bytes: bytearray, install_name: str) -> None:
+    """Append an LC_LOAD_DYLIB command into Mach-O header padding."""
+    info = inspect_macho(binary_bytes)
+    if info.crypt_id != 0:
+        raise ValueError("Cannot inject dylib into an encrypted executable.")
+
+    base = info.slice_offset
+    encoded_name = install_name.encode("utf-8") + b"\0"
+    cmd_size = (24 + len(encoded_name) + 7) & ~7
+    dylib_cmd = (
+        struct.pack("<IIIIII", LC_LOAD_DYLIB, cmd_size, 24, 0, 0, 0) + encoded_name
+    ).ljust(cmd_size, b"\0")
+
+    _, _, _, _, ncmds, sizeofcmds, _, _ = struct.unpack_from(
+        "<IiiIIIII", binary_bytes, base
+    )
+    cmd_area_start = base + 32
+    cmd_area_end = cmd_area_start + sizeofcmds
+    if encoded_name[:-1] in binary_bytes[cmd_area_start:cmd_area_end]:
+        return
+
+    min_section_offset = base + info.slice_size
+    for section in info.sections:
+        min_section_offset = min(min_section_offset, section.file_offset)
+
+    new_cmd_end = cmd_area_end + cmd_size
+    if new_cmd_end > min_section_offset:
+        raise ValueError("Insufficient Mach-O header padding for LC_LOAD_DYLIB.")
+    if any(binary_bytes[cmd_area_end:new_cmd_end]):
+        raise ValueError("Mach-O load command padding is not empty.")
+
+    binary_bytes[cmd_area_end:new_cmd_end] = dylib_cmd
+    struct.pack_into("<II", binary_bytes, base + 16, ncmds + 1, sizeofcmds + cmd_size)
+
+
 def ensure_posix_executable_attr(info: ZipInfo) -> ZipInfo:
     """Enforce Unix 0o100755 permissions on executables even when repacking on Windows."""
     cloned = ZipInfo(filename=info.filename, date_time=info.date_time)
@@ -333,6 +396,38 @@ def ensure_posix_executable_attr(info: ZipInfo) -> ZipInfo:
     perm_bits = (existing_mode & 0o7777) | 0o755
     cloned.external_attr = (file_type_bits | perm_bits) << 16
     return cloned
+
+
+def discover_extension_bundles(source: ZipFile) -> list[dict[str, str]]:
+    """Inspect embedded .appex Info.plist files to classify App Extensions."""
+    bundles: list[dict[str, str]] = []
+    for name in source.namelist():
+        if not name.endswith(".appex/Info.plist") or not name.startswith(
+            EXTENSION_PREFIXES
+        ):
+            continue
+        try:
+            plist_data = plistlib.loads(source.read(name))
+        except plistlib.InvalidFileException as exc:
+            raise ValueError(f"Invalid extension Info.plist: {name}") from exc
+
+        executable = plist_data.get("CFBundleExecutable", "")
+        if not isinstance(executable, str) or not executable:
+            continue
+        root = name.removesuffix("Info.plist")
+        bundles.append(
+            {
+                "root": root,
+                "bundle_id": str(plist_data.get("CFBundleIdentifier", "")),
+                "executable": root + executable,
+                "point": str(
+                    plist_data.get("NSExtension", {}).get(
+                        "NSExtensionPointIdentifier", ""
+                    )
+                ),
+            }
+        )
+    return bundles
 
 
 def is_framework_macho_candidate(entry_name: str) -> bool:
@@ -355,6 +450,7 @@ def build_healthyig_ipa(
     keep_home: bool = False,
     block_stories: bool = False,
     scan_frameworks: bool = True,
+    sideload_fix_dylib: Path | None = None,
 ) -> dict[str, int]:
     """Patch a decrypted Instagram IPA and repack it cleanly for iOS sideloading."""
     input_ipa = input_ipa.resolve()
@@ -363,6 +459,14 @@ def build_healthyig_ipa(
         raise FileNotFoundError(f"Source IPA not found: {input_ipa}")
     if input_ipa == output_ipa:
         raise ValueError("Input and output IPA paths must differ.")
+
+    if sideload_fix_dylib is not None:
+        sideload_fix_dylib = sideload_fix_dylib.resolve()
+        if not sideload_fix_dylib.is_file():
+            raise FileNotFoundError(
+                f"Sideload fix dylib not found: {sideload_fix_dylib}"
+            )
+        validate_sideload_fix_dylib(sideload_fix_dylib)
 
     replacements = build_replacement_table(
         preset=preset,
@@ -373,6 +477,7 @@ def build_healthyig_ipa(
 
     total_hits: dict[str, int] = {}
     patched_frameworks: dict[str, bytearray] = {}
+    patched_extensions: dict[str, bytearray] = {}
 
     with tempfile.TemporaryDirectory(
         prefix=".healthyig-ios-", dir=output_ipa.parent
@@ -398,6 +503,8 @@ def build_healthyig_ipa(
                     for name in sorted(names):
                         if not is_framework_macho_candidate(name):
                             continue
+                        if name == SIDELOAD_FIX_ARCHIVE_PATH:
+                            continue
                         fw_blob = bytearray(source.read(name))
                         try:
                             fw_hits = patch_macho_endpoints(fw_blob, replacements)
@@ -418,12 +525,44 @@ def build_healthyig_ipa(
                         "No target API endpoints were found in the IPA binaries."
                     )
 
+                removed_roots: set[str] = set()
+                empty_ext_dirs: set[str] = set()
+                if sideload_fix_dylib is None:
+                    removed_roots.update(EXTENSION_PREFIXES)
+                else:
+                    inject_load_dylib(main_binary, SIDELOAD_FIX_MAIN_INSTALL_NAME)
+                    ext_bundles = discover_extension_bundles(source)
+                    removed_roots = {
+                        b["root"]
+                        for b in ext_bundles
+                        if b["point"] in UNSUPPORTED_EXTENSION_POINTS
+                        or b["bundle_id"] in UNSUPPORTED_EXTENSION_BUNDLE_IDS
+                    }
+                    kept_bundles = [
+                        b for b in ext_bundles if b["root"] not in removed_roots
+                    ]
+                    empty_ext_dirs = {
+                        prefix
+                        for prefix in EXTENSION_PREFIXES
+                        if not any(b["root"].startswith(prefix) for b in kept_bundles)
+                    }
+                    for bundle in kept_bundles:
+                        ext_exec = bundle["executable"]
+                        if ext_exec in names:
+                            ext_blob = bytearray(source.read(ext_exec))
+                            inject_load_dylib(ext_blob, SIDELOAD_FIX_EXT_INSTALL_NAME)
+                            patched_extensions[ext_exec] = ext_blob
+
                 removed_entries = 0
                 LOGGER.info("Repacking IPA with POSIX 0755 executable permissions...")
                 with ZipFile(staged_zip, "w", allowZip64=True) as target:
                     for info in source.infolist():
                         fname = info.filename
-                        if fname.startswith(EXTENSION_PREFIXES):
+                        if fname == SIDELOAD_FIX_ARCHIVE_PATH:
+                            continue
+                        if fname in empty_ext_dirs or any(
+                            fname.startswith(root) for root in removed_roots
+                        ):
                             removed_entries += 1
                             continue
                         if fname == EXECUTABLE_PATH:
@@ -436,6 +575,11 @@ def build_healthyig_ipa(
                                 ensure_posix_executable_attr(info), "w"
                             ) as writer:
                                 writer.write(patched_frameworks[fname])
+                        elif fname in patched_extensions:
+                            with target.open(
+                                ensure_posix_executable_attr(info), "w"
+                            ) as writer:
+                                writer.write(patched_extensions[fname])
                         elif info.is_dir():
                             target.writestr(info, b"")
                         else:
@@ -444,6 +588,17 @@ def build_healthyig_ipa(
                                 target.open(info, "w") as writer,
                             ):
                                 shutil.copyfileobj(reader, writer, length=1024 * 1024)
+
+                    if sideload_fix_dylib is not None:
+                        dylib_info = ZipInfo(SIDELOAD_FIX_ARCHIVE_PATH)
+                        dylib_info.create_system = 3
+                        dylib_info.compress_type = ZIP_DEFLATED
+                        dylib_info.external_attr = 0o100755 << 16
+                        with (
+                            sideload_fix_dylib.open("rb") as reader,
+                            target.open(dylib_info, "w") as writer,
+                        ):
+                            shutil.copyfileobj(reader, writer)
         except BadZipFile as exc:
             raise ValueError(f"Invalid IPA/ZIP archive: {exc}") from exc
 
@@ -461,6 +616,12 @@ def build_healthyig_ipa(
         len(total_hits),
         removed_entries,
     )
+    if sideload_fix_dylib is not None:
+        LOGGER.info(
+            "Injected %s (anti-logout fix) into main app and %d compatible extensions.",
+            SIDELOAD_FIX_NAME,
+            len(patched_extensions),
+        )
     LOGGER.info("Output IPA: %s", output_ipa)
     return total_hits
 
@@ -502,6 +663,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Only patch Payload/Instagram.app/Instagram without scanning Frameworks/",
     )
+    parser.add_argument(
+        "--sideload-fix",
+        type=Path,
+        default=None,
+        help="Optional HealthyIGSideloadFix.dylib to fix the iOS force-quit logout issue (#7)",
+    )
     parser.add_argument("-v", "--verbose", action="store_true", help="Verbose output")
     args = parser.parse_args(argv)
 
@@ -510,11 +677,12 @@ def main(argv: list[str] | None = None) -> int:
         format="[%(levelname)s] %(message)s",
     )
 
-    output_path = (
-        args.output
-        if args.output is not None
-        else args.input_ipa.resolve().parent / "HealthyIG-iOS.ipa"
-    )
+    if args.output is not None:
+        output_path = args.output
+    else:
+        suffix = "-NoLogout" if args.sideload_fix else ""
+        output_path = args.input_ipa.resolve().parent / f"HealthyIG-iOS{suffix}.ipa"
+
     try:
         hits = build_healthyig_ipa(
             input_ipa=args.input_ipa,
@@ -523,6 +691,7 @@ def main(argv: list[str] | None = None) -> int:
             keep_home=args.keep_home,
             block_stories=args.block_stories,
             scan_frameworks=not args.no_scan_frameworks,
+            sideload_fix_dylib=args.sideload_fix,
         )
         if args.verbose:
             for pattern, count in sorted(hits.items()):
